@@ -1,0 +1,65 @@
+# Nothing ran the tests on a pull request before this file, and the tests are the
+# only thing that says a merge or a new animap release did not change an answer.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test:
+    name: Format, vet, test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: gofmt
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            echo "gofmt wants these files, run gofmt -w on them:"
+            echo "$unformatted"
+            exit 1
+          fi
+
+      - run: go vet ./...
+      - run: go test ./...
+
+  # The mapping moves without this repository moving, so the release the API is
+  # reading today is part of what has to be tested: a document shaped in a way
+  # this package misreads breaks anime answers while every fixture still passes.
+  real-release:
+    name: Test against the latest animap release
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Fetch and verify the mirrored release
+        run: |
+          set -euo pipefail
+          base=https://github.com/TheIntroDB/animap/releases/latest/download
+          curl -fsSL -o "$RUNNER_TEMP/animap.json" "$base/animap.json"
+          curl -fsSL -o "$RUNNER_TEMP/animap.json.sha256" "$base/animap.json.sha256"
+          cd "$RUNNER_TEMP"
+          sha256sum -c animap.json.sha256
+          echo "the release is $(du -h animap.json | cut -f1)"
+
+      - run: go test -count=1 ./pkg/anime/ -run TestAgainstTheRealRelease -v
+        env:
+          ANIMAP_FILE: ${{ runner.temp }}/animap.json
