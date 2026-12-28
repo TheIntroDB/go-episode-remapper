@@ -6,6 +6,10 @@ on:
   push:
     branches: [main]
   pull_request:
+  # A release can land without a commit here, so the release job has to run on a
+  # clock as well: "the mapping moved and we misread it" is not a diff.
+  schedule:
+    - cron: "37 6 * * *"
 
 permissions:
   contents: read
@@ -18,6 +22,9 @@ jobs:
   test:
     name: Format, vet, test
     runs-on: ubuntu-latest
+    # The nightly run exists for the release job: with no commit behind it, the
+    # fixtures have nothing new to say.
+    if: ${{ github.event_name != 'schedule' }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
