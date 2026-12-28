@@ -97,9 +97,8 @@ type Resolver struct {
 	// for logging when an answer looks wrong.
 	DocVersion int
 
-	once    sync.Once
-	byAniDB map[int][]int // AniDB anime id -> its AniList entry ids
-	byMAL   map[int][]int // MyAnimeList id -> its AniList entry ids
+	once  sync.Once
+	byMAL map[int][]int // MyAnimeList id -> its AniList entry ids
 }
 
 // New builds a resolver over a decoded document.
@@ -152,11 +151,41 @@ func (r *Resolver) OnTVDBByAniDB(anidbID, episode int) ([]Placement, error) {
 	if episode < 1 {
 		return nil, fmt.Errorf("%w: anidb %d episode %d", ErrEpisodeOutside, anidbID, episode)
 	}
+	a, ok := r.idx.Anime(anidbID)
+	if !ok {
+		return nil, fmt.Errorf("%w: anidb %d", ErrUnknownID, anidbID)
+	}
+	// A number past the anime's last regular episode is the caller's mistake, and
+	// the two ways mapread reports it read as answers it is not: a row carrying
+	// AniDB's episode list yields a nowhere statement (ErrNoTVDB, documented as
+	// permanent, so a mistyped number would be cached as one), and a row without
+	// the list yields no episode at all (ErrUnknownID, for an anime that is
+	// plainly in the mapping). A run the row names past that number is a real
+	// statement about a real episode and keeps its own path.
+	if last := a.Last.Of(mapread.Regular); episode > last && !coversRegular(a, episode) {
+		return nil, fmt.Errorf("%w: anidb %d has %d regular episodes, episode %d asked",
+			ErrEpisodeOutside, anidbID, last, episode)
+	}
 	st, ok := r.idx.Episode(mapread.Ref{AniDB: anidbID, Kind: mapread.Regular, Number: episode})
 	if !ok {
 		return nil, fmt.Errorf("%w: anidb %d", ErrUnknownID, anidbID)
 	}
 	return r.fromStatements(anidbID, []*mapread.Statement{st.TVDB}, false)
+}
+
+// coversRegular reports whether a regular run the row names covers episode n.
+//
+// It is what separates a number AniDB lists past Last.Regular -- which runs name
+// with their ids and state no landing for -- from a number past the end of the
+// anime: mapread answers both with no placements, and only one of them is a
+// caller error. The scan is linear because a row carries a handful of runs.
+func coversRegular(a mapread.Anime, n int) bool {
+	for _, run := range a.Episodes {
+		if run.Kind == mapread.Regular && run.Start <= n && n <= run.End {
+			return true
+		}
+	}
+	return false
 }
 
 // OnTVDBByMAL resolves entry episode episode (1-based, in AniList order) of the
@@ -210,27 +239,27 @@ func (r *Resolver) FilmsByMAL(malID int) ([]int, error) {
 	return out, nil
 }
 
-// FilmsByAniDB is FilmsByAniList for an AniDB anime id.
+// FilmsByAniDB is FilmsByAniList for an AniDB anime id: the movies that anime's
+// own row states.
+//
+// The row, not the entries that hold it, because those are not the same set: an
+// AniDB row can state a film that no entry links to (the answer would be
+// ErrUnknownID for a movie the mapping plainly has), and an entry can hold parts
+// of two anime that state different films (the answer would name both, for a
+// question about one). It also ignores whatever episode range an entry selected,
+// which is the only thing that matters when the question is about the anime.
 func (r *Resolver) FilmsByAniDB(anidbID int) ([]int, error) {
-	owned := r.entriesForAniDB(anidbID)
-	if len(owned) == 0 {
+	a, ok := r.idx.Anime(anidbID)
+	if !ok {
 		return nil, fmt.Errorf("%w: anidb %d", ErrUnknownID, anidbID)
 	}
 	var out []int
-	var firstErr error
-	for _, e := range owned {
-		ids, err := r.films(e)
-		if err != nil {
-			if firstErr == nil {
-				firstErr = err
-			}
-			continue
-		}
-		out = append(out, ids...)
+	for _, run := range a.Episodes {
+		out = append(out, run.TMDBMovies...)
 	}
 	out = uniqueInts(out)
 	if len(out) == 0 {
-		return nil, firstErr
+		return nil, fmt.Errorf("%w: anidb %d", ErrNoFilm, anidbID)
 	}
 	return out, nil
 }
@@ -325,9 +354,20 @@ func (r *Resolver) fromEntries(subject int, entries []mapread.Entry, episode int
 	}
 	var chosen []Placement
 	var firstErr error
+	nowhereAt := 0
 	for _, e := range entries {
 		got, err := r.placements(e, episode)
 		if err != nil {
+			// An entry stating the episode is nowhere contradicts one that places
+			// it: "here" and "nowhere" cannot both be true of one episode, and
+			// keeping the landing would make the answer depend on which AniList id
+			// came first. Silence is not a disagreement -- ErrUnstated says the
+			// mapping has nothing for the episode, and ErrNoParts and
+			// ErrEpisodeOutside say the entry cannot be asked -- so those leave
+			// the landing standing.
+			if errors.Is(err, ErrNoTVDB) {
+				nowhereAt = e.AniListID
+			}
 			if firstErr == nil {
 				firstErr = err
 			}
@@ -340,6 +380,10 @@ func (r *Resolver) fromEntries(subject int, entries []mapread.Entry, episode int
 		if !samePlacements(chosen, got) {
 			return nil, fmt.Errorf("%w: %d names anilist %d and others", ErrAmbiguousID, subject, e.AniListID)
 		}
+	}
+	if chosen != nil && nowhereAt != 0 {
+		return nil, fmt.Errorf("%w: %d names anilist %d, which places the episode nowhere on TVDB",
+			ErrAmbiguousID, subject, nowhereAt)
 	}
 	if chosen == nil {
 		return nil, firstErr
@@ -359,9 +403,11 @@ func (r *Resolver) films(entry mapread.Entry) ([]int, error) {
 	return out, nil
 }
 
-// entriesForMAL and entriesForAniDB read the reverse indexes, which mapread does
-// not answer by design: an entry is reachable by its AniList id only, and these
-// are the other two directions the callers need.
+// entriesForMAL reads the reverse index, which mapread does not answer by
+// design: an entry is reachable by its AniList id only, and a MyAnimeList id is
+// the other direction this package is asked for. AniDB ids need no such index --
+// mapread answers those rows directly, and the AniDB questions are about the row
+// rather than about the entries that hold it.
 func (r *Resolver) entriesForMAL(malID int) []mapread.Entry {
 	r.buildIndexes()
 	var out []mapread.Entry
@@ -373,30 +419,10 @@ func (r *Resolver) entriesForMAL(malID int) []mapread.Entry {
 	return out
 }
 
-func (r *Resolver) entriesForAniDB(anidbID int) []mapread.Entry {
-	r.buildIndexes()
-	var out []mapread.Entry
-	for _, anilistID := range r.byAniDB[anidbID] {
-		if e, ok := r.idx.Entry(anilistID); ok {
-			out = append(out, e)
-		}
-	}
-	return out
-}
-
 func (r *Resolver) buildIndexes() {
 	r.once.Do(func() {
-		r.byAniDB = make(map[int][]int)
 		r.byMAL = make(map[int][]int)
 		for _, e := range r.doc.Entries {
-			seen := make(map[int]struct{}, len(e.Parts))
-			for _, p := range e.Parts {
-				if _, dup := seen[p.AniDBID]; dup {
-					continue
-				}
-				seen[p.AniDBID] = struct{}{}
-				r.byAniDB[p.AniDBID] = append(r.byAniDB[p.AniDBID], e.AniListID)
-			}
 			if e.IDs == nil {
 				continue
 			}
@@ -404,10 +430,8 @@ func (r *Resolver) buildIndexes() {
 				r.byMAL[malID] = append(r.byMAL[malID], e.AniListID)
 			}
 		}
-		for _, m := range []map[int][]int{r.byAniDB, r.byMAL} {
-			for id := range m {
-				sort.Ints(m[id])
-			}
+		for id := range r.byMAL {
+			sort.Ints(r.byMAL[id])
 		}
 	})
 }
@@ -434,9 +458,16 @@ func dedupePlacements(in []Placement) []Placement {
 			p.Combined = p.Combined || out[i].Combined
 			out[i] = p
 		default:
+			// Same precedence on both sides: a stated placement against a stated
+			// one, or two defaults. Anything else was the case above.
+			equal := out[i].Default == p.Default
 			out[i].Combined = out[i].Combined || p.Combined
 			out[i].Default = out[i].Default && p.Default
-			if out[i].TVDBEpisodeID == 0 {
+			// A default placement's episode id is the id of the guess, so it may
+			// not fill the id of a stated one: that would make the answer depend
+			// on the order the targets are written in, since the stated-before-
+			// default order replaces the default outright and leaves the id 0.
+			if equal && out[i].TVDBEpisodeID == 0 {
 				out[i].TVDBEpisodeID = p.TVDBEpisodeID
 			}
 		}
@@ -444,30 +475,36 @@ func dedupePlacements(in []Placement) []Placement {
 	return out
 }
 
+// placementKey is every field a caller receives about a placement. Agreement is
+// compared over all of it, not only the coordinate: two entries can share
+// S1E1 and still disagree on the TVDB episode id or on whether the episode is a
+// combined part, and keeping the first entry's metadata would make the answer
+// depend on AniList id order instead of on the mapping.
+type placementKey struct {
+	series, season, episode, episodeID int
+	def, combined                      bool
+}
+
+func keyOf(p Placement) placementKey {
+	return placementKey{p.Series, p.Season, p.Episode, p.TVDBEpisodeID, p.Default, p.Combined}
+}
+
 func samePlacements(a, b []Placement) bool {
 	if len(a) != len(b) {
 		return false
 	}
-	key := func(p Placement) [4]int { return [4]int{p.Series, p.Season, p.Episode, boolInt(p.Default)} }
-	index := make(map[[4]int]int, len(a))
+	index := make(map[placementKey]int, len(a))
 	for _, p := range a {
-		index[key(p)]++
+		index[keyOf(p)]++
 	}
 	for _, p := range b {
-		k := key(p)
+		k := keyOf(p)
 		if index[k] == 0 {
 			return false
 		}
 		index[k]--
 	}
 	return true
-}
-
-func boolInt(b bool) int {
-	if b {
-		return 1
-	}
-	return 0
 }
 
 func uniqueInts(in []int) []int {

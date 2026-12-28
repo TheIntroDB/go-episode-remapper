@@ -439,3 +439,175 @@ func TestAgainstTheRealRelease(t *testing.T) {
 		t.Fatalf("anilist 113415 ep 1 = %+v, want series 377543", jjk)
 	}
 }
+
+// A number past the anime's last regular episode is the caller's mistake, and it
+// has to arrive as one however the row is shaped: with AniDB's episode list read
+// mapread answers a nowhere statement (ErrNoTVDB, which the package documents as
+// permanent), and without it, no episode at all (ErrUnknownID, for an anime that
+// is plainly in the mapping). A mistyped number cached as a permanent miss is the
+// cost of getting this wrong.
+func TestOnTVDBByAniDB_PastTheLastRegularEpisodeIsOutside(t *testing.T) {
+	listed := doc(nil, anime(23, 76885, run(mapread.Regular, 1, 26, targets(tgt(1, 13, 26, 219120)))))
+	if _, err := New(listed).OnTVDBByAniDB(23, 27); !errors.Is(err, ErrEpisodeOutside) {
+		t.Errorf("row with AniDB's list: err = %v, want ErrEpisodeOutside", err)
+	}
+
+	unlisted := anime(23, 76885, run(mapread.Regular, 1, 26, targets(tgt(1, 13, 26, 219120))))
+	unlisted.EpisodesListed = false
+	if _, err := New(doc(nil, unlisted)).OnTVDBByAniDB(23, 27); !errors.Is(err, ErrEpisodeOutside) {
+		t.Errorf("row without AniDB's list: err = %v, want ErrEpisodeOutside", err)
+	}
+
+	// The last episode number itself is a real question, not an out-of-range one,
+	// and its answer is the run's.
+	p, err := New(listed).OnTVDBByAniDB(23, 26)
+	got := mustPlacements(t, p, err)
+	if len(got) != 1 || got[0].Episode != 38 {
+		t.Fatalf("episode 26 = %+v, want S1E38", got)
+	}
+}
+
+// A run the mapping names past Last.Regular is a real statement about a real
+// episode -- AniDB lists episodes the mapping places nowhere -- and it must not
+// be flattened into "outside the anime".
+func TestOnTVDBByAniDB_CoveredRunPastTheLastIsAnswered(t *testing.T) {
+	nowhere := anime(23, 76885,
+		run(mapread.Regular, 1, 2, targets(tgt(1, 1, 2, 100))),
+		run(mapread.Regular, 27, 27, targets()))
+	nowhere.Last = mapread.Last{Regular: 2}
+	if _, err := New(doc(nil, nowhere)).OnTVDBByAniDB(23, 27); !errors.Is(err, ErrNoTVDB) {
+		t.Fatalf("covering run stating nowhere: err = %v, want ErrNoTVDB", err)
+	}
+
+	lands := anime(23, 76885,
+		run(mapread.Regular, 1, 2, targets(tgt(1, 1, 2, 100))),
+		run(mapread.Regular, 27, 27, targets(tgt(2, 1, 1, 500))))
+	lands.Last = mapread.Last{Regular: 2}
+	p, err := New(doc(nil, lands)).OnTVDBByAniDB(23, 27)
+	got := mustPlacements(t, p, err)
+	if len(got) != 1 || got[0].Season != 2 || got[0].Episode != 1 {
+		t.Fatalf("covering run that lands = %+v, want S2E1", got)
+	}
+}
+
+func TestFilmsByAniDB_ReadsTheAnimeRowNotTheEntries(t *testing.T) {
+	// A row can state a film no entry links to; the question is about the anime,
+	// so the answer cannot depend on whether somebody made an entry for it.
+	orphan := anime(190, 0, mapread.Run{Kind: mapread.Regular, Start: 1, End: 1,
+		TMDBMovies: []int{12345}})
+	got, err := New(doc(nil, orphan)).FilmsByAniDB(190)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(got) != 1 || got[0] != 12345 {
+		t.Fatalf("films = %v, want [12345]", got)
+	}
+
+	// An entry holding two anime states both of their films; asking about one
+	// anime must not answer with the other's.
+	twoParts := doc(
+		[]mapread.Entry{entry(19, mapread.IDs{MAL: []int{1900}}, part(190), part(191))},
+		anime(190, 0, mapread.Run{Kind: mapread.Regular, Start: 1, End: 1, TMDBMovies: []int{12345}}),
+		anime(191, 0, mapread.Run{Kind: mapread.Regular, Start: 1, End: 1, TMDBMovies: []int{12346}}),
+	)
+	one, err := New(twoParts).FilmsByAniDB(190)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(one) != 1 || one[0] != 12345 {
+		t.Fatalf("anidb 190 films = %v, want [12345] alone", one)
+	}
+	// ...while the entry path still answers with both, which is what it is for.
+	both, err := New(twoParts).FilmsByAniList(19)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(both) != 2 {
+		t.Fatalf("anilist 19 films = %v, want both", both)
+	}
+}
+
+// "Somewhere" and "nowhere" cannot both be true of one episode of one anime. A
+// MAL id on entries that split that way is ambiguous, not the first entry's
+// answer.
+func TestOnTVDBByMAL_NowhereAgainstALandingIsAmbiguous(t *testing.T) {
+	d := doc(
+		[]mapread.Entry{
+			entry(1, mapread.IDs{MAL: []int{1700}}, part(23)),
+			entry(2, mapread.IDs{MAL: []int{1700}}, part(24)),
+		},
+		anime(23, 76885, run(mapread.Regular, 1, 26, targets(tgt(1, 13, 26, 219120)))),
+		anime(24, 76886, run(mapread.Regular, 1, 12, targets())),
+	)
+	if _, err := New(d).OnTVDBByMAL(1700, 1); !errors.Is(err, ErrAmbiguousID) {
+		t.Fatalf("err = %v, want ErrAmbiguousID", err)
+	}
+	// Silence is not disagreement: an entry with nothing stated for the episode
+	// leaves the other entry's landing standing.
+	silent := doc(
+		[]mapread.Entry{
+			entry(1, mapread.IDs{MAL: []int{1700}}, part(23)),
+			entry(2, mapread.IDs{MAL: []int{1700}}, part(24)),
+		},
+		anime(23, 76885, run(mapread.Regular, 1, 26, targets(tgt(1, 13, 26, 219120)))),
+		anime(24, 76886, run(mapread.Regular, 1, 12, nil)),
+	)
+	p, err := New(silent).OnTVDBByMAL(1700, 1)
+	got := mustPlacements(t, p, err)
+	if len(got) != 1 || got[0].Season != 1 || got[0].Episode != 13 {
+		t.Fatalf("placements = %+v, want the S1E13 the stating entry names", got)
+	}
+}
+
+// Two entries can agree on the coordinate and disagree on what a caller is told
+// about it. The answer must then be ambiguity, not whichever entry AniList id
+// order put first.
+func TestOnTVDBByMAL_MetadataDisagreementIsAmbiguous(t *testing.T) {
+	ids := doc(
+		[]mapread.Entry{
+			entry(1, mapread.IDs{MAL: []int{1700}}, part(23)),
+			entry(2, mapread.IDs{MAL: []int{1700}}, part(24)),
+		},
+		anime(23, 76885, run(mapread.Regular, 1, 26, targets(tgtNoIDs(1, 13)))),
+		anime(24, 76885, run(mapread.Regular, 1, 26, targets(tgt(1, 13, 26, 219120)))),
+	)
+	if _, err := New(ids).OnTVDBByMAL(1700, 1); !errors.Is(err, ErrAmbiguousID) {
+		t.Errorf("episode id disagrees: err = %v, want ErrAmbiguousID", err)
+	}
+
+	combined := doc(
+		[]mapread.Entry{
+			entry(1, mapread.IDs{MAL: []int{1700}}, combinedPart(23)),
+			entry(2, mapread.IDs{MAL: []int{1700}}, part(24)),
+		},
+		anime(23, 76885, run(mapread.Regular, 1, 26, targets(tgt(1, 13, 26, 219120)))),
+		anime(24, 76885, run(mapread.Regular, 1, 26, targets(tgt(1, 13, 26, 219120)))),
+	)
+	if _, err := New(combined).OnTVDBByMAL(1700, 1); !errors.Is(err, ErrAmbiguousID) {
+		t.Errorf("combined disagrees: err = %v, want ErrAmbiguousID", err)
+	}
+}
+
+// A default placement's episode id is the id of the guess. Letting it fill a
+// stated placement's missing id would make the answer depend on the order the
+// row's runs are written in: stated-then-default would carry 55, and
+// default-then-stated would carry 0.
+func TestCombinedEpisode_StatedBeforeDefaultDoesNotInheritTheDefaultID(t *testing.T) {
+	stated := run(mapread.Regular, 1, 1, targets(tgtNoIDs(1, 1)))
+	byDefault := run(mapread.Regular, 2, 2, targets(dflt(tgt(1, 1, 1, 55))))
+	for name, runs := range map[string][]mapread.Run{
+		"stated first":  {stated, byDefault},
+		"default first": {byDefault, stated},
+	} {
+		d := doc(
+			[]mapread.Entry{entry(1, mapread.IDs{AniDB: []int{23}}, combinedPart(23))},
+			anime(23, 76885, runs...),
+		)
+		p, err := New(d).OnTVDBByAniList(1, 1)
+		got := mustPlacements(t, p, err)
+		want := Placement{Series: 76885, Season: 1, Episode: 1, Combined: true}
+		if len(got) != 1 || got[0] != want {
+			t.Errorf("%s: placements = %+v, want %+v", name, got, want)
+		}
+	}
+}

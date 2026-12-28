@@ -67,24 +67,45 @@ them can change:
 | `ErrNoParts` | the entry states no AniDB episodes (~21% of entries) | only on a new release |
 | `ErrUnstated` | nothing is stated for this episode | only on a new release |
 | `ErrNoTVDB` | stated to be nowhere on TVDB, or the anime has no TVDB id | never |
-| `ErrEpisodeOutside` | episode 0, or past what the entry covers | caller bug |
+| `ErrEpisodeOutside` | episode 0, past what the entry covers, or past the anime's last regular episode | caller bug |
 | `ErrAmbiguousID` | a MAL id on several entries that disagree | never |
 | `ErrNoFilm` | no TMDB movie is stated | only on a new release |
 
-A MAL id is not one-to-one with entries: 24 of them in the current release sit on
-more than one. When those entries place the episode identically it is answered
+A number past the anime's last regular episode is `ErrEpisodeOutside` on every
+path, however the row is shaped: a row carrying AniDB's episode list answers a
+nowhere statement for it, and `ErrNoTVDB` would cache a mistyped number as a
+permanent miss. A run the mapping names past that number is a real statement
+about a real episode — AniDB lists episodes no run places — and is answered as
+one.
+
+A MAL id is not one-to-one with entries: 25 of them in the 2026-12-28 release sit
+on more than one. When those entries place the episode identically it is answered
 once; when they disagree it is `ErrAmbiguousID`, because picking one would serve
-a neighbouring entry's episode silently.
+a neighbouring entry's episode silently. Identically means everything a caller
+receives — the coordinate, the TVDB episode id and `Combined` — not only the
+coordinate: two entries can agree on S1E1 and disagree on which TVDB episode that
+is, and keeping the first entry's copy would make the answer depend on AniList id
+order. An entry stating the episode is nowhere also disagrees with one that places
+it, since both cannot be true. Silence is not disagreement: `ErrUnstated`,
+`ErrNoParts` and `ErrEpisodeOutside` say the entry has nothing to say about this
+episode, so they leave the stating entry's answer standing.
 
 Two targets naming the same TVDB coordinate are one placement, and the stated
 target wins outright — including its TVDB episode id, which is the one that was
-not guessed.
+not guessed. A default target's guessed id never fills a stated placement's
+missing id, so the answer is the same whichever order the runs are written in.
 
 ## Films
 
 Anime films are placed on **TMDB**, not TVDB, so `FilmsByAniList`,
 `FilmsByMAL` and `FilmsByAniDB` return TMDB movie ids: an input to a TMDB → TVDB
 film lookup, not a TVDB id. There is no episode to ask about.
+
+The AniList and MAL questions are answered by the entries those ids reach, so an
+entry holding parts of two anime answers with the films of both. The AniDB
+question is answered by the anime's own row, so it returns that anime's films
+alone — including films no entry links to, which the entry path cannot reach at
+all.
 
 ## Refreshing
 
