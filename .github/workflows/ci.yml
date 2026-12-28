@@ -50,6 +50,9 @@ jobs:
   real-release:
     name: Test against the latest animap release
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
@@ -70,3 +73,29 @@ jobs:
       - run: go test -count=1 ./pkg/anime/ -run TestAgainstTheRealRelease -v
         env:
           ANIMAP_FILE: ${{ runner.temp }}/animap.json
+
+      # A red nightly build is only a signal if it reaches a person, and Actions
+      # notifications depend on an account setting this repository cannot see.
+      # An issue does not: it notifies on the mention, keeps the failure next to
+      # the code, and repeats as comments rather than as one more closed thread.
+      - name: Tell a person when the nightly check fails
+        if: failure() && github.event_name == 'schedule'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TITLE: The latest animap release no longer reads cleanly
+        run: |
+          set -euo pipefail
+          url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          existing=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open \
+            --search "$TITLE in:title" --json number --jq '.[0].number // ""')
+          if [ -n "$existing" ]; then
+            gh issue comment "$existing" --repo "$GITHUB_REPOSITORY" \
+              --body "Failed again in $url"
+          else
+            gh issue create --repo "$GITHUB_REPOSITORY" --title "$TITLE" --body "The nightly check against the latest animap release failed: $url
+
+          @Pasithea0 the release the API is reading may have changed shape -- a new document
+          version, or a member that belongs to another version. The API refuses such a release
+          and keeps serving the previous one, so answers stay correct and stale until mapread
+          is bumped. The job log names the member and the path it was found at."
+          fi
