@@ -1,6 +1,6 @@
 <img align="right" width="88" src="https://raw.githubusercontent.com/TheIntroDB/theintrodb-assets/main/badge.png" alt="TheIntroDB">
 
-[![Go 1.22%2B](https://img.shields.io/badge/Go-1.22%2B-00ADD8?style=flat-square&logo=go&logoColor=4ade80&labelColor=0d0d0d)](https://go.dev)
+[![Go 1.27.5%2B](https://img.shields.io/badge/Go-1.27.5%2B-00ADD8?style=flat-square&logo=go&logoColor=4ade80&labelColor=0d0d0d)](https://go.dev)
 [![License](https://img.shields.io/github/license/TheIntroDB/go-episode-remapper?style=flat-square&logo=gnu&logoColor=4ade80&label=License&labelColor=0d0d0d&color=038939)](https://github.com/TheIntroDB/go-episode-remapper/blob/main/LICENSE)
 
 [![Stars](https://img.shields.io/github/stars/TheIntroDB/go-episode-remapper?style=flat-square&logo=github&logoColor=4ade80&label=Stars&labelColor=0d0d0d&color=038939)](https://github.com/TheIntroDB/go-episode-remapper/stargazers)
@@ -94,6 +94,21 @@ spellings include the Jellyfin `Series.DisplayOrder` aliases `altdvd` and
   behaviour is unchanged. An unset `FallbackSeasonTypes` now takes the module's
   documented default (`official, dvd, alternate, regional`) instead of silently
   searching the primary season type only.
+- Anime ids: pkg/anime — AniList, AniDB and MyAnimeList → TVDB, from
+  [animap](https://github.com/cplieger/animap)'s mapping. See
+  [`pkg/anime/anime.md`](pkg/anime/anime.md) for the reading rule, the error
+  taxonomy and its data licence.
+  - anime.New(document) / anime.Build(fetched *mapread.Fetched)
+  - (*Resolver).OnTVDBByAniList(anilistID, episode)
+  - (*Resolver).OnTVDBByAniDB(anidbID, episode)
+  - (*Resolver).OnTVDBByMAL(malID, episode)
+  - (*Resolver).FilmsByAniList / FilmsByMAL / FilmsByAniDB → TMDB movie ids
+
+## Go version
+
+`go 1.27.5`, because animap's reader (`mapread`) requires it. Go's toolchain
+switching downloads it automatically for consumers, but a build that pins its own
+toolchain needs to move too.
 
 ## License
 
